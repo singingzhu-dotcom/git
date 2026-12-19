@@ -130,9 +130,14 @@ def main():
         print("Generating synthetic demo dataset (3,000 docs, 512 dim, 10 overlapping labels)...")
         docs, label_to_docs, queries, docs_path, labels_path, queries_path = generate_demo_data(work_dir)
 
-        for label, quant_args in [("FP32 (8B)", []), ("Quant5B (u32+u8)", ["--quant5b"])]:
-            idx_dir = work_dir / ("idx_q5b" if quant_args else "idx_fp32")
-            out_path = work_dir / ("out_q5b.jsonl" if quant_args else "out_fp32.jsonl")
+        for label, tag, extra_args in [
+            ("Uniform FP32 (8B)", "unif_fp32", []),
+            ("Uniform Quant5B (u32+u8)", "unif_q5b", ["--quant5b"]),
+            ("Adaptive A2 FP32 (40% budget)", "a2_fp32", ["--adaptive"]),
+            ("Adaptive A2 + Quant5B (40% budget)", "a2_q5b", ["--adaptive", "--quant5b"]),
+        ]:
+            idx_dir = work_dir / f"idx_{tag}"
+            out_path = work_dir / f"out_{tag}.jsonl"
 
             print(f"\n=== Running {label} ===")
             subprocess.run(
@@ -146,7 +151,7 @@ def main():
                     "--residual-lambda", "80",
                     "--min-support", "0.10",
                     "--max-support", "0.55",
-                    *quant_args,
+                    *extra_args,
                 ],
                 check=True,
             )
@@ -166,9 +171,12 @@ def main():
             )
             recall, routes = evaluate(out_path, docs, label_to_docs, queries, top_k=10)
             meta = json.loads((idx_dir / "meta.json").read_text())
+            extra_info = ""
+            if meta.get("adaptive"):
+                extra_info = f", zero_slots = {meta['adaptive_zero_slot_pct']:.1f}%, max_depth = {meta['adaptive_max_depth']}"
             print(
                 f"Result [{label}]: Recall@10 = {recall*100:.2f}%, "
-                f"residual_bytes = {meta['residual_bytes']:,} B, routes = {routes}"
+                f"residual_bytes = {meta['residual_bytes']:,} B{extra_info}, routes = {routes}"
             )
             assert recall >= 0.98, f"Unexpectedly low recall: {recall}"
 

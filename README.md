@@ -20,7 +20,10 @@ Attribute filtering on inverted indexes for Learned Sparse Retrieval (LSR, e.g. 
 ```
 
 - **Shared Global Head**: Keeps a small global Seismic index (e.g., `--head-lambda 3500`) with pre-scoring filtering (`filter_gate`), directly scoring head candidates with the exact forward index to avoid single-pool partial-score truncation loss.
-- **Strictly Deduplicated Residual Layer**: Only for intermediate-size labels (`min_support < |L| < max_support`), stores the top `--residual-lambda` (e.g. `250`) postings per term **strictly excluding** documents already present in the global head. Supports both **FP32 (8B/posting)** and **5B Quantization (`--quant5b`: `u32 doc_id + u8 weight` + per-list `f32` scale)**.
+- **Strictly Deduplicated Residual Layer**: Only for intermediate-size labels (`min_support < |L| < max_support`), stores non-head postings **strictly excluding** documents already present in the global head. Supports:
+  - **Adaptive Reachability-Aware Allocation (`--adaptive`, recommended)**: Solves a globally optimal concave budget-allocation problem across all `(term, label)` slots using marginal utility $u_{t,L}(k) = (N_{\text{ref}} / S_L)^\beta \cdot w_{t,L,k}^p / (h_{t,L} + k + \tau)^\alpha$, automatically pruning >90% of well-covered slots to depth 0 while allocating deeper lists to starved slots (4× smaller residual at equal or higher recall).
+  - **Uniform Allocation** (default): Fixed `--residual-lambda` depth per `(term, label)` slot.
+  - **5B Quantization (`--quant5b`)**: `u32 doc_id + u8 weight` + per-list `f32` scale (combinable with `--adaptive`).
 - **Multi-Label AND Reuse**: Does not build indexes for label combinations; routes `A AND B` to the sparsest residual-indexed parent label while checking the full intersection mask.
 
 ---
@@ -74,18 +77,22 @@ This generates a synthetic sparse dataset (3,000 docs, 512 dims, 10 overlapping 
 
 ### Build Index
 
+**Recommended (Adaptive A2 + 5B Quantization)**:
 ```bash
 ./target/release/lsri build \
   --docs path/to/docs.jsonl \
   --labels path/to/labels.jsonl \
   --output path/to/index_dir \
   --head-lambda 3500 \
-  --residual-lambda 250 \
+  --adaptive \
+  --adaptive-budget 16850000 \
   --min-support 0.10 \
   --max-support 0.50 \
   --quant5b
 ```
 
+- `--adaptive`: enables reachability-aware global optimal residual allocation (defaults: `--adaptive-alpha 0.7`, `--adaptive-beta 0.5`, `--adaptive-p 1.5`, `--adaptive-tau 10.0`, `--adaptive-max-cap 2000`). If `--adaptive-budget` is omitted, it defaults to 40% of the uniform `--residual-lambda` posting count.
+- Omit `--adaptive` for uniform per-slot truncation (`--residual-lambda 250`).
 - `--min-support` / `--max-support`: values `<= 1.0` are treated as corpus fractions (e.g., `0.10` = 10% of documents); values `> 1.0` are treated as absolute document counts (e.g., `100000`).
 - Omit `--quant5b` to store FP32 (8B/posting) residuals instead of 5B quantized (`u32 + u8`) residuals.
 

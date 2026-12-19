@@ -60,6 +60,28 @@ enum Commands {
         /// Compress residual postings using 5-byte quantization (u32 doc_id + u8 weight + f32 scale)
         #[arg(long, default_value_t = false)]
         quant5b: bool,
+        /// Enable reachability-aware global optimal adaptive residual allocation (A2)
+        #[arg(long, default_value_t = false)]
+        adaptive: bool,
+        /// Total residual posting budget B across all (term, label) slots when --adaptive is set.
+        /// Defaults to 40% of the uniform --residual-lambda posting count if omitted.
+        #[arg(long)]
+        adaptive_budget: Option<usize>,
+        /// Head-coverage saturation exponent alpha in (h_{t,L} + k + tau)^(-alpha)
+        #[arg(long, default_value_t = 0.7)]
+        adaptive_alpha: f64,
+        /// Inverse-support label fairness exponent beta in (N_ref / S_L)^beta
+        #[arg(long, default_value_t = 0.5)]
+        adaptive_beta: f64,
+        /// Posting weight exponent p in w_{t,L,k}^p
+        #[arg(long, default_value_t = 1.5)]
+        adaptive_p: f64,
+        /// Rank smoothing constant tau in (h_{t,L} + k + tau)^(-alpha)
+        #[arg(long, default_value_t = 10.0)]
+        adaptive_tau: f64,
+        /// Maximum per-slot candidate depth considered during adaptive allocation
+        #[arg(long, default_value_t = 2000)]
+        adaptive_max_cap: usize,
     },
     /// Search an LSRI index using 3-way routing (Pull / Head+Residual / Head-only)
     Search {
@@ -135,6 +157,14 @@ struct IndexMeta {
     min_support_docs: usize,
     max_support_docs: usize,
     quant5b: bool,
+    #[serde(default)]
+    adaptive: bool,
+    #[serde(default)]
+    adaptive_postings: Option<usize>,
+    #[serde(default)]
+    adaptive_zero_slot_pct: Option<f64>,
+    #[serde(default)]
+    adaptive_max_depth: Option<usize>,
     num_labels: usize,
     num_residual_labels: usize,
     head_index_bytes: usize,
@@ -511,6 +541,34 @@ fn init_rank_gate(index: &HeadIndex) -> usize {
     filter_gate::init_rank(&starts, end)
 }
 
+#[derive(Clone, Copy)]
+struct AdaptiveConfig {
+    enabled: bool,
+    budget: Option<usize>,
+    alpha: f64,
+    beta: f64,
+    p_exp: f64,
+    tau: f64,
+    max_cap: usize,
+}
+
+#[inline]
+fn adaptive_utility(gamma: f64, w: f32, h_tl: usize, k1: usize, cfg: AdaptiveConfig) -> f32 {
+    let wp = if cfg.p_exp == 0.0 {
+        1.0
+    } else if cfg.p_exp == 1.0 {
+        f64::from(w)
+    } else {
+        f64::from(w).powf(cfg.p_exp)
+    };
+    let denom = if cfg.alpha == 0.0 {
+        1.0
+    } else {
+        (h_tl as f64 + k1 as f64 + cfg.tau).powf(cfg.alpha)
+    };
+    (gamma * wp / denom) as f32
+}
+
 fn build_cmd(
     docs_path: &Path,
     labels_path: &Path,
@@ -520,6 +578,7 @@ fn build_cmd(
     min_support: f64,
     max_support: f64,
     quant5b: bool,
+    adaptive: AdaptiveConfig,
 ) {
     let total_start = Instant::now();
     fs::create_dir_all(output_dir).expect("failed to create output directory");
@@ -542,12 +601,14 @@ fn build_cmd(
 
     let mut label_metas = Vec::with_capacity(label_names.len());
     let mut doc_res_labels: Vec<Vec<usize>> = vec![Vec::new(); num_docs];
+    let mut res_label_supports: Vec<usize> = Vec::new();
     let mut num_residual_labels = 0usize;
     for (i, (name, docs)) in label_names.iter().zip(&label_docs).enumerate() {
         let support = docs.len();
         let res_id = if support > min_support_docs && support < max_support_docs {
             let rid = num_residual_labels;
             num_residual_labels += 1;
+            res_label_supports.push(support);
             for &d in docs {
                 doc_res_labels[d as usize].push(rid);
             }
@@ -591,13 +652,21 @@ fn build_cmd(
         (head_index_bytes + rank_gate_bytes) as f64 / 1e6
     );
 
-    println!(
-        "[4/4] Building strictly deduplicated per-label residuals (lambda = {residual_lambda}, quant5b = {quant5b}) ..."
-    );
+    if adaptive.enabled {
+        println!(
+            "[4/4] Building adaptive (A2) deduplicated residuals (alpha={}, beta={}, p={}, tau={}, max_cap={}, quant5b={}) ...",
+            adaptive.alpha, adaptive.beta, adaptive.p_exp, adaptive.tau, adaptive.max_cap, quant5b
+        );
+    } else {
+        println!(
+            "[4/4] Building strictly deduplicated per-label residuals (lambda = {residual_lambda}, quant5b = {quant5b}) ..."
+        );
+    }
     let res_start = Instant::now();
     // Build full inverted lists from the forward index for residual construction
     let mut full_inv: Vec<Vec<Posting>> = vec![Vec::new(); dim];
-    if num_residual_labels > 0 && residual_lambda > 0 {
+    let build_any = num_residual_labels > 0 && (adaptive.enabled || residual_lambda > 0);
+    if build_any {
         for d in 0..num_docs {
             if doc_res_labels[d].is_empty() {
                 continue;
@@ -628,55 +697,220 @@ fn build_cmd(
 
     let mut in_head = vec![0u8; num_docs];
     let mut per_label_buf: Vec<Vec<Posting>> = vec![Vec::new(); num_residual_labels];
+    let mut adaptive_zero_slots: usize = 0;
+    let mut adaptive_max_depth: usize = 0;
+    let mut adaptive_postings_written: usize = 0;
 
-    for t in 0..dim {
-        if num_residual_labels == 0 {
-            break;
-        }
-        let head_docs = head_index.get_doc_ids_in_postings(t);
-        for &d in &head_docs {
-            in_head[d] = 1;
-        }
+    if adaptive.enabled && num_residual_labels > 0 {
+        // Compute scale-free N_ref = mean support of residual-indexed labels
+        let n_ref = res_label_supports.iter().sum::<usize>() as f64 / num_residual_labels as f64;
+        let gammas: Vec<f64> = res_label_supports
+            .iter()
+            .map(|&s| (n_ref / (s.max(1) as f64)).powf(adaptive.beta))
+            .collect();
 
-        let mut postings = std::mem::take(&mut full_inv[t]);
-        postings.retain(|p| in_head[p.doc as usize] == 0);
-        postings.sort_unstable_by(|a, b| {
-            b.weight
-                .total_cmp(&a.weight)
-                .then_with(|| a.doc.cmp(&b.doc))
-        });
-
-        for buf in &mut per_label_buf {
-            buf.clear();
-        }
-        for p in &postings {
-            for &rid in &doc_res_labels[p.doc as usize] {
-                if per_label_buf[rid].len() < residual_lambda {
-                    per_label_buf[rid].push(*p);
-                }
+        // Log-spaced histogram to find exact global utility threshold theta* in O(M) time, < 2 MB RAM
+        const NBINS: usize = 200_000;
+        const LOG_MIN: f64 = -25.0;
+        const LOG_MAX: f64 = 15.0;
+        const INV_SPAN: f64 = (NBINS as f64) / (LOG_MAX - LOG_MIN);
+        let bin_of = |u: f32| -> usize {
+            if u <= 0.0 {
+                return 0;
             }
-        }
-
-        for rid in 0..num_residual_labels {
-            let list = &per_label_buf[rid];
-            if quant5b {
-                let max_w = list.first().map(|p| p.weight).unwrap_or(0.0);
-                q5b_scales.push(max_w);
-                let inv_scale = if max_w > 0.0 { 255.0 / max_w } else { 0.0 };
-                for p in list {
-                    q5b_ids.push(p.doc);
-                    let code = (p.weight * inv_scale).round().clamp(0.0, 255.0) as u8;
-                    q5b_codes.push(code);
-                }
-                ptr.push(q5b_ids.len() as u64);
+            let lu = f64::from(u).ln();
+            if lu <= LOG_MIN {
+                0
+            } else if lu >= LOG_MAX {
+                NBINS + 1
             } else {
-                fp32_data.extend_from_slice(list);
-                ptr.push(fp32_data.len() as u64);
+                1 + ((lu - LOG_MIN) * INV_SPAN) as usize
+            }
+        };
+
+        // Pass 1: filter non-head, sort each term's postings once, and populate utility histogram
+        let mut hist = vec![0u64; NBINS + 2];
+        let mut h_cnt = vec![0usize; num_residual_labels];
+        let mut total_cand: usize = 0;
+        let mut uniform_equiv_postings: usize = 0;
+        let mut term_h_cnts: Vec<Vec<u32>> = Vec::with_capacity(dim);
+
+        for t in 0..dim {
+            let head_docs = head_index.get_doc_ids_in_postings(t);
+            h_cnt.fill(0);
+            for &d in &head_docs {
+                in_head[d] = 1;
+                for &rid in &doc_res_labels[d] {
+                    h_cnt[rid] += 1;
+                }
+            }
+            term_h_cnts.push(h_cnt.iter().map(|&x| x as u32).collect());
+
+            let postings = &mut full_inv[t];
+            postings.retain(|p| in_head[p.doc as usize] == 0);
+            postings.sort_unstable_by(|a, b| {
+                b.weight
+                    .total_cmp(&a.weight)
+                    .then_with(|| a.doc.cmp(&b.doc))
+            });
+
+            for buf in &mut per_label_buf {
+                buf.clear();
+            }
+            for p in postings.iter() {
+                for &rid in &doc_res_labels[p.doc as usize] {
+                    if per_label_buf[rid].len() < adaptive.max_cap {
+                        per_label_buf[rid].push(*p);
+                    }
+                }
+            }
+            for rid in 0..num_residual_labels {
+                let list = &per_label_buf[rid];
+                uniform_equiv_postings += list.len().min(residual_lambda);
+                for (k0, p) in list.iter().enumerate() {
+                    let u = adaptive_utility(gammas[rid], p.weight, h_cnt[rid], k0 + 1, adaptive);
+                    hist[bin_of(u)] += 1;
+                    total_cand += 1;
+                }
+            }
+            for &d in &head_docs {
+                in_head[d] = 0;
             }
         }
 
-        for &d in &head_docs {
-            in_head[d] = 0;
+        let target_budget = adaptive
+            .budget
+            .unwrap_or_else(|| ((uniform_equiv_postings as f64) * 0.40).round() as usize)
+            .min(total_cand);
+
+        let theta: f32 = if target_budget >= total_cand {
+            0.0
+        } else {
+            let mut acc = 0u64;
+            let mut cut_bin = NBINS + 1;
+            for b in (0..=NBINS + 1).rev() {
+                if acc + hist[b] >= target_budget as u64 {
+                    cut_bin = b;
+                    break;
+                }
+                acc += hist[b];
+            }
+            if cut_bin == 0 {
+                0.0
+            } else {
+                (LOG_MIN + (cut_bin as f64) / INV_SPAN).exp() as f32
+            }
+        };
+
+        // Pass 2: materialize globally optimal adaptive lists (FP32 or Quant5B)
+        for t in 0..dim {
+            let postings = std::mem::take(&mut full_inv[t]);
+            for buf in &mut per_label_buf {
+                buf.clear();
+            }
+            for p in &postings {
+                for &rid in &doc_res_labels[p.doc as usize] {
+                    if per_label_buf[rid].len() < adaptive.max_cap {
+                        per_label_buf[rid].push(*p);
+                    }
+                }
+            }
+            let hc = &term_h_cnts[t];
+            for rid in 0..num_residual_labels {
+                let list = &per_label_buf[rid];
+                let mut keep = 0usize;
+                while keep < list.len()
+                    && adaptive_utility(
+                        gammas[rid],
+                        list[keep].weight,
+                        hc[rid] as usize,
+                        keep + 1,
+                        adaptive,
+                    ) >= theta
+                {
+                    keep += 1;
+                }
+                if keep == 0 {
+                    adaptive_zero_slots += 1;
+                } else {
+                    adaptive_max_depth = adaptive_max_depth.max(keep);
+                    adaptive_postings_written += keep;
+                }
+                let kept = &list[..keep];
+                if quant5b {
+                    let max_w = kept.first().map(|p| p.weight).unwrap_or(0.0);
+                    q5b_scales.push(max_w);
+                    let inv_scale = if max_w > 0.0 { 255.0 / max_w } else { 0.0 };
+                    for p in kept {
+                        q5b_ids.push(p.doc);
+                        let code = (p.weight * inv_scale).round().clamp(0.0, 255.0) as u8;
+                        q5b_codes.push(code);
+                    }
+                    ptr.push(q5b_ids.len() as u64);
+                } else {
+                    fp32_data.extend_from_slice(kept);
+                    ptr.push(fp32_data.len() as u64);
+                }
+            }
+        }
+        let zero_pct = if total_slots > 0 {
+            100.0 * (adaptive_zero_slots as f64) / (total_slots as f64)
+        } else {
+            0.0
+        };
+        println!(
+            "      Adaptive A2 allocation: budget={target_budget}, kept={adaptive_postings_written}, theta={theta:.6}, zero_slots={adaptive_zero_slots}/{total_slots} ({zero_pct:.1}%), max_depth={adaptive_max_depth}"
+        );
+    } else {
+        for t in 0..dim {
+            if num_residual_labels == 0 {
+                break;
+            }
+            let head_docs = head_index.get_doc_ids_in_postings(t);
+            for &d in &head_docs {
+                in_head[d] = 1;
+            }
+
+            let mut postings = std::mem::take(&mut full_inv[t]);
+            postings.retain(|p| in_head[p.doc as usize] == 0);
+            postings.sort_unstable_by(|a, b| {
+                b.weight
+                    .total_cmp(&a.weight)
+                    .then_with(|| a.doc.cmp(&b.doc))
+            });
+
+            for buf in &mut per_label_buf {
+                buf.clear();
+            }
+            for p in &postings {
+                for &rid in &doc_res_labels[p.doc as usize] {
+                    if per_label_buf[rid].len() < residual_lambda {
+                        per_label_buf[rid].push(*p);
+                    }
+                }
+            }
+
+            for rid in 0..num_residual_labels {
+                let list = &per_label_buf[rid];
+                if quant5b {
+                    let max_w = list.first().map(|p| p.weight).unwrap_or(0.0);
+                    q5b_scales.push(max_w);
+                    let inv_scale = if max_w > 0.0 { 255.0 / max_w } else { 0.0 };
+                    for p in list {
+                        q5b_ids.push(p.doc);
+                        let code = (p.weight * inv_scale).round().clamp(0.0, 255.0) as u8;
+                        q5b_codes.push(code);
+                    }
+                    ptr.push(q5b_ids.len() as u64);
+                } else {
+                    fp32_data.extend_from_slice(list);
+                    ptr.push(fp32_data.len() as u64);
+                }
+            }
+
+            for &d in &head_docs {
+                in_head[d] = 0;
+            }
         }
     }
 
@@ -706,6 +940,22 @@ fn build_cmd(
         min_support_docs,
         max_support_docs,
         quant5b,
+        adaptive: adaptive.enabled,
+        adaptive_postings: if adaptive.enabled {
+            Some(adaptive_postings_written)
+        } else {
+            None
+        },
+        adaptive_zero_slot_pct: if adaptive.enabled && total_slots > 0 {
+            Some(100.0 * (adaptive_zero_slots as f64) / (total_slots as f64))
+        } else {
+            None
+        },
+        adaptive_max_depth: if adaptive.enabled {
+            Some(adaptive_max_depth)
+        } else {
+            None
+        },
         num_labels: label_names.len(),
         num_residual_labels,
         head_index_bytes,
@@ -1244,6 +1494,13 @@ fn main() {
             min_support,
             max_support,
             quant5b,
+            adaptive,
+            adaptive_budget,
+            adaptive_alpha,
+            adaptive_beta,
+            adaptive_p,
+            adaptive_tau,
+            adaptive_max_cap,
         } => build_cmd(
             &docs,
             &labels,
@@ -1253,6 +1510,15 @@ fn main() {
             min_support,
             max_support,
             quant5b,
+            AdaptiveConfig {
+                enabled: adaptive,
+                budget: adaptive_budget,
+                alpha: adaptive_alpha,
+                beta: adaptive_beta,
+                p_exp: adaptive_p,
+                tau: adaptive_tau,
+                max_cap: adaptive_max_cap,
+            },
         ),
         Commands::Search {
             index,
