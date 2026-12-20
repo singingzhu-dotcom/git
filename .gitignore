@@ -25,6 +25,7 @@ __pycache__/
 venv/
 
 # Build and coverage output
+/target/
 dist/
 build/
 coverage/

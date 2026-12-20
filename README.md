@@ -20,11 +20,12 @@ Attribute filtering on inverted indexes for Learned Sparse Retrieval (LSR, e.g. 
 ```
 
 - **Shared Global Head**: Keeps a small global Seismic index (e.g., `--head-lambda 3500`) with pre-scoring filtering (`filter_gate`), directly scoring head candidates with the exact forward index to avoid single-pool partial-score truncation loss.
-- **Strictly Deduplicated Residual Layer**: Only for intermediate-size labels (`min_support < |L| < max_support`), stores non-head postings **strictly excluding** documents already present in the global head. Supports:
-  - **Adaptive Reachability-Aware Allocation (`--adaptive`, recommended)**: Solves a globally optimal concave budget-allocation problem across all `(term, label)` slots using marginal utility $u_{t,L}(k) = (N_{\text{ref}} / S_L)^\beta \cdot w_{t,L,k}^p / (h_{t,L} + k + \tau)^\alpha$, automatically pruning >90% of well-covered slots to depth 0 while allocating deeper lists to starved slots (4× smaller residual at equal or higher recall).
+- **Strictly Deduplicated Residual Layer**: Only for intermediate-to-large atomic labels (`min_support < |L| < max_support`), stores non-head postings **strictly excluding** documents already present in the global head. Supports:
+  - **Adaptive Head-Aware Budget Allocation (`--adaptive`, recommended)**: Solves a budget-constrained marginal-utility allocation across all `(term, label)` slots using $u_{t,L}(k) = (N_{\text{ref}} / |L|)^\beta \cdot w_{t,L,k}^p / (h_{t,L} + k + \tau)^\alpha$, where $h_{t,L}$ is the number of label-$L$ documents already retained in the shared global head. Requires **no query logs (zero cold start)**, prunes 12%–71% of structurally non-empty slots to depth 0 depending on label density and budget, and transfers zero-tuning from 1M to 8.84M documents.
   - **Uniform Allocation** (default): Fixed `--residual-lambda` depth per `(term, label)` slot.
-  - **5B Quantization (`--quant5b`)**: `u32 doc_id + u8 weight` + per-list `f32` scale (combinable with `--adaptive`).
+  - **5B Quantization (`--quant5b`)**: `u32 doc_id + u8 weight` + per-list `f32` scale (reduces residual list storage by 35%–37% with virtually zero Recall@10 loss; combinable with `--adaptive`).
 - **Multi-Label AND Reuse**: Does not build indexes for label combinations; routes `A AND B` to the sparsest residual-indexed parent label while checking the full intersection mask.
+- **Optional Residual-Seeded Head Search**: `PlainInvertedIndex::search_seeded` in `src/inverted_index.rs` supports seeding the global head Top-$k$ heap from residual candidates for an optional speed–quality trade-off knob.
 
 ---
 
@@ -91,7 +92,7 @@ This generates a synthetic sparse dataset (3,000 docs, 512 dims, 10 overlapping 
   --quant5b
 ```
 
-- `--adaptive`: enables reachability-aware global optimal residual allocation (defaults: `--adaptive-alpha 0.7`, `--adaptive-beta 0.5`, `--adaptive-p 1.5`, `--adaptive-tau 10.0`, `--adaptive-max-cap 2000`). If `--adaptive-budget` is omitted, it defaults to 40% of the uniform `--residual-lambda` posting count.
+- `--adaptive`: enables head-aware proxy-utility residual allocation (defaults: `--adaptive-alpha 0.7`, `--adaptive-beta 0.5`, `--adaptive-p 1.5`, `--adaptive-tau 10.0`, `--adaptive-max-cap 2000`). If `--adaptive-budget` is omitted, it defaults to 40% of the uniform `--residual-lambda` posting count.
 - Omit `--adaptive` for uniform per-slot truncation (`--residual-lambda 250`).
 - `--min-support` / `--max-support`: values `<= 1.0` are treated as corpus fractions (e.g., `0.10` = 10% of documents); values `> 1.0` are treated as absolute document counts (e.g., `100000`).
 - Omit `--quant5b` to store FP32 (8B/posting) residuals instead of 5B quantized (`u32 + u8`) residuals.
@@ -112,6 +113,35 @@ This generates a synthetic sparse dataset (3,000 docs, 512 dims, 10 overlapping 
 ```
 
 Each output line in `results.jsonl` contains `id`, `route` (`pull` | `head_plus_residual` | `head_only` | `pull_fallback` | `empty`), `legal_docs`, `results` (`[{doc_id, score}]`), and microsecond stage timings (`prep_us`, `head_us`, `residual_us`, `rerank_us`, `total_us`).
+
+---
+
+## Key Empirical Results (MS MARCO SPLADE, 1M & 8.84M)
+
+All results below use isolated single-core processes, strict equal-byte budgets across residual baselines, shared rerank cap `M = 500`, and zero-tuning transfer of the 1M-frozen A2 formula (`alpha=0.7, beta=0.5, p=1.5, tau=10`) to 8.84M documents:
+
+### 8.84M Real Hostnames (Top-27 MS MARCO Domains + Unfiltered, 28 Conditions, 256 Sealed Queries)
+
+| Method | Total Space | Extra List Space | Macro Recall@10 | 24 Domains (20K–100K) Recall / Mean Lat | Overall Mean Lat | P95 Lat |
+|---|---:|---:|---:|---:|---:|---:|
+| `Head-Only` (`fixed3500`, `q20_h05`) | 9.680 GB | 0 MB | 62.92% | 59.34% / 6.59 ms | 7.14 ms | 11.63 ms |
+| `No-Res Head + Pull(<=100K)` | 9.680 GB | 0 MB | 97.78% | 100.00% / 21.36 ms | 19.88 ms | 37.94 ms |
+| `Larger Global Head` (`fixed15000`, `q40_h03`) | 14.469 GB | +4,789 MB | 91.25% | — | 41.42 ms | 64.06 ms |
+| `M0-unif-exact` (equal-byte uniform, `lambda=169`) | 9.971 GB | 297.4 MB | 98.18% | — | 7.76 ms | 11.95 ms |
+| `Head + C1-A2` (two-channel, non-deduplicated) | 9.972 GB | 298.5 MB | 98.71% | — | 7.94 ms | 12.11 ms |
+| **`M0-A2` (LSRI, FP32, zero-tuning)** | **9.972 GB** | **298.5 MB** | **99.36%** | **99.89% / 7.72 ms (2.77x faster than Pull)** | **8.24 ms** | **12.48 ms** |
+| **`M0-A2-Q5B` (LSRI + 5B Quantization)** | **9.866 GB** | **192.2 MB (+2.0%)** | **99.36%** | **99.89% / ~7.9 ms** | **8.44 ms** | **12.69 ms** |
+
+- On **8.84M Synthetic Overlapping Labels + AND (48 conditions, 500K–2M labels)**, `M0-A2` (+1.00 GB FP32 / 635 MB 5B) outperforms strict equal-byte `M0-unif-exact` by **+3.83 pp** and two-channel `Head + C1-A2` by **+7.09 pp**, while dominating `Head fixed7000 (q40_h03)` with **1.13 GB less space** and **2.07× faster mean latency** (2.27× P95).
+- On **1M Fresh Hold-Out (`Val-3`, 80 gate conditions)**, `M0-A2` (+140 MB) passes **80/80** conditions at 99% Recall@10 (vs 72/80 for strict equal-byte uniform and 56/80 for two-channel `Head + C1-A2`), and runs **3.74× faster mean / 7.15× faster P95** than `Head + Pull(<=100K)`.
+
+## Scope & Applicability
+
+- **Best fit (W2 mixed workloads)**: Systems that must retain a shared global sparse index for unfiltered queries while also serving filtered queries over medium-to-large hot atomic labels (e.g., 10K–500K docs: top domains, categories, year/month buckets, tenants) and their `AND` combinations.
+- **When simpler paths are better**:
+  - Very small/fragmented labels (e.g., per-day buckets or long-tail domains with <10K docs): exact forward `Pull` is already sub-millisecond and exact — no residual needed.
+  - Pure-label workloads (`W1`) that never serve unfiltered queries: independent per-label champion lists (`C1`) do not need to pay for a shared global head.
+  - Ultra-wide filters (>15%–25% of corpus): recall is bounded by the global head and rerank pool cap `M` rather than residual storage.
 
 ---
 

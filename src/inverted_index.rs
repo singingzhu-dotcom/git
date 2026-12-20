@@ -200,6 +200,30 @@ where
         <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
             From<SparseVectorView<'q, ComponentFor<S>, f32>>,
     {
+        self.search_seeded(query, k, query_cut, heap_factor, n_knn, first_sorted, &[])
+    }
+
+    /// Block-max search pre-seeded with verified legal `(doc_id, exact_score)` pairs.
+    /// Pre-seeding tightens the initial Top-k heap threshold before scanning any block,
+    /// safely accelerating block-max pruning under selective attribute filters.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn search_seeded<'q>(
+        &'q self,
+        query: SparseVectorView<'q, ComponentFor<S>, f32>,
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        n_knn: usize,
+        first_sorted: bool,
+        seeds: &[(u32, f32)],
+    ) -> Vec<ScoredVectorDotProduct>
+    where
+        S: SeismicSearchDataset,
+        EncoderFor<S>: VectorEncoder<Distance = DotProduct, QueryParams = ()>,
+        <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
+            From<SparseVectorView<'q, ComponentFor<S>, f32>>,
+    {
         let query_components = query.components();
         let query_values = query.values();
 
@@ -220,6 +244,15 @@ where
         // most queries without a rehash while keeping the table inside L2. The previous
         // `query_cut * 5000` sizing asked for ~288 KB per query.
         let mut visited = FxHashSet::with_capacity_and_hasher(2000, Default::default());
+
+        for &(doc_id, score) in seeds {
+            let range = self.forward_index.range_from_id(doc_id as u64);
+            visited.insert(range.start);
+            heap.push(ScoredRange {
+                distance: DotProduct::from(score),
+                range,
+            });
+        }
 
         // Evaluate the posting list only for the top score query terms
         let mut iter = query_components
